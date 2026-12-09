@@ -129,37 +129,61 @@ def uploaded_to_bgr(uploaded_file):
     return cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
 
 
+def _extract_from_ocr_items(out, known):
+    keys = []
+    texts = [str(item[1] or "").strip() for item in (out or []) if item and len(item) >= 2]
+
+    # فحص كل سطر منفرد + دمج كل سطرين متتاليين (للحالات التي ينفصل فيها GN عن الرقم في سطرين)
+    candidates = list(texts)
+    for i in range(len(texts) - 1):
+        candidates.append(f"{texts[i]} {texts[i + 1]}")
+
+    for txt in candidates:
+        for raw_n in gn_numbers(txt):
+            k = norm_gn(raw_n)
+            if not gn_len_ok(k):
+                continue
+            if k not in known and len(k) >= FUZZY_MIN_DIGITS:
+                fk = fuzzy_match(k, known)
+                if fk:
+                    k = fk
+            keys.append(k)
+
+    # استرجاع ذكي: أي رقم مطابق للفهرس المعروف وموجود في أسطر OCR حتى لو سقطت حروف GN
+    if known:
+        for txt in texts:
+            cleaned = _digits(txt.translate(ARABIC_DIGITS))
+            if len(cleaned) >= 4 and cleaned in known and cleaned not in keys:
+                keys.append(cleaned)
+
+    return keys
+
+
 def ocr_image_gn(bgr_img, known):
     eng = get_rapid_ocr()
     if eng is None:
         raise RuntimeError("محرك RapidOCR غير متوفر. تأكد من تثبيت rapidocr-onnxruntime و onnxruntime.")
 
     h, w = bgr_img.shape[:2]
-    scale = min(1.0, 1800.0 / max(h, w))
+    scale = min(1.0, 2600.0 / max(h, w))
     base = cv2.resize(bgr_img, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1 else bgr_img
 
+    # تجهيز نسختين: الصورة الكاملة + الشريط السفلي مكبّرًا (حيث تتركز ملصقات GN)
+    bh, _ = base.shape[:2]
+    bottom_strip = base[int(bh * 0.45):, :]
+    bottom_up = cv2.resize(bottom_strip, None, fx=1.6, fy=1.6, interpolation=cv2.INTER_CUBIC)
+
     found_keys = []
-    for code in ROT_CODES:
-        rot = base if code is None else cv2.rotate(base, code)
-        try:
-            out = eng(rot, use_cls=False)
-        except TypeError:
-            out = eng(rot)
-        if isinstance(out, tuple):
-            out = out[0]
-        for item in (out or []):
-            txt = str(item[1] or "").strip()
-            for raw_n in gn_numbers(txt):
-                k = norm_gn(raw_n)
-                if not gn_len_ok(k):
-                    continue
-                if k not in known and len(k) >= FUZZY_MIN_DIGITS:
-                    fk = fuzzy_match(k, known)
-                    if fk:
-                        k = fk
-                found_keys.append(k)
-        if found_keys:
-            break
+    for img_variant in (base, bottom_up):
+        for code in ROT_CODES:
+            rot = img_variant if code is None else cv2.rotate(img_variant, code)
+            try:
+                out = eng(rot, use_cls=False)
+            except TypeError:
+                out = eng(rot)
+            if isinstance(out, tuple):
+                out = out[0]
+            found_keys.extend(_extract_from_ocr_items(out, known))
 
     counts = Counter(found_keys)
     ordered = []
