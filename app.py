@@ -695,4 +695,36 @@ with tab3:
     with st.form("new_book_form"):
         c1, c2 = st.columns(2)
         with c1:
-            new_gn = st.text_
+            new_gn = st.text_input("الرقم العام (GN) *")
+            new_title = st.text_input("العنوان *")
+            new_author = st.text_input("المؤلف")
+        with c2:
+            new_dept = st.selectbox("القسم", options=departments_list, index=default_dept_idx)
+            new_loc = st.text_input("الدولاب / مكان الكتاب (location) *")
+            new_shelf = st.text_input("الرف (shelf)")
+        submitted = st.form_submit_button("💾 حفظ المقتنى", type="primary")
+
+    if submitted:
+        k = norm_gn(new_gn)
+        if not gn_len_ok(k) or not new_title.strip() or not new_loc.strip():
+            st.error("يرجى إدخال رقم GN صحيح (1-5 خانات) والعنوان والدولاب.")
+        else:
+            record = {
+                "GN": k,
+                "location": new_loc.strip(),
+                "title": new_title.strip(),
+                "author": new_author.strip(),
+                "department": str(new_dept).strip(),
+                "shelf": new_shelf.strip(),
+                "added_by": st.session_state.logged_in_user,
+                "updated_at": time.strftime("%Y-%m-%d %H:%M"),
+            }
+            st.session_state.catalog[k] = record
+            if st.session_state.gs_ws is not None:
+                try:
+                    append_to_gsheets(st.session_state.gs_ws, record)
+                    st.success(f"تمت إضافة GN:{k} وحفظه في Google Sheets.")
+                except Exception as ex:
+                    st.warning(f"أُضيف في الجلسة ولكن تعذر الحفظ في Google Sheets: {ex}")
+            else:
+                st.success(f"تمت إضافة GN:{k} في الجلسة الحالية.")
