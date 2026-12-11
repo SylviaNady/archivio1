@@ -410,6 +410,57 @@ def evaluate_key(key, book_info, current_cabinet="", shelf_majority=None):
     return "✔ متطابق مع المسجّل", "ok", info
 
 
+def _is_wrong_place(status_text):
+    s = str(status_text or "")
+    return ("✘" in s) or ("مكان خاطئ" in s)
+
+
+def _is_not_in_excel(status_text):
+    s = str(status_text or "")
+    return "غير موجود في ملف البيانات" in s
+
+
+def filter_inventory_df(df, filter_mode):
+    if df is None or df.empty or "الحالة" not in df.columns:
+        return df
+    if filter_mode == "not_found":
+        return df[df["الحالة"].apply(_is_not_in_excel)]
+    if filter_mode == "wrong_place":
+        return df[df["الحالة"].apply(_is_wrong_place)]
+    return df
+
+
+def render_filter_buttons(state_key):
+    if state_key not in st.session_state:
+        st.session_state[state_key] = "all"
+
+    c1, c2, c3 = st.columns([1, 1.5, 1.3])
+    with c1:
+        if st.button("📋 الكل", key=f"{state_key}_btn_all", use_container_width=True):
+            st.session_state[state_key] = "all"
+    with c2:
+        if st.button("❓ غير موجود بالإكسل", key=f"{state_key}_btn_not_found", use_container_width=True):
+            st.session_state[state_key] = "not_found"
+    with c3:
+        if st.button("✘ في مكان خاطئ", key=f"{state_key}_btn_wrong", use_container_width=True):
+            st.session_state[state_key] = "wrong_place"
+
+    return st.session_state[state_key]
+
+
+def style_inventory_df(df):
+    if df is None or df.empty:
+        return df
+
+    def _highlight_row(row):
+        status = str(row.get("الحالة", "") or "")
+        if _is_wrong_place(status):
+            return ["background-color: rgba(255, 75, 75, 0.18);"] * len(row)
+        return [""] * len(row)
+
+    return df.style.apply(_highlight_row, axis=1)
+
+
 # ======================================================================
 # تهيئة الجلسة وتسجيل الدخول
 # ======================================================================
@@ -423,6 +474,8 @@ if "catalog" not in st.session_state:
     st.session_state.catalog = {}
 if "inventory_rows" not in st.session_state:
     st.session_state.inventory_rows = []
+if "last_scan_rows" not in st.session_state:
+    st.session_state.last_scan_rows = []
 if "gs_sh" not in st.session_state:
     st.session_state.gs_sh = None
 if "gs_ws" not in st.session_state:
@@ -537,37 +590,45 @@ with tab1:
     )
     if st.button("▶️ بدء التحليل", type="primary") and files:
         all_rows = []
+        scan_records = []
         for uf in files:
             bgr = uploaded_to_bgr(uf)
+            rgb_img = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
             keys, counts = ocr_image_gn(bgr, known_keys)
             locs_in_img = [catalog[k]["location"] for k in keys if k in catalog and catalog[k].get("location")]
             majority_loc = Counter(locs_in_img).most_common(1)[0][0] if locs_in_img else None
 
-            col_img, col_tbl = st.columns([1, 1.6])
-            with col_img:
-                st.image(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), caption=uf.name, use_container_width=True)
-            with col_tbl:
-                if not keys:
-                    st.info(f"لم يتم التعرف على أرقام GN واضحة في {uf.name}.")
-                else:
-                    img_rows = []
-                    for k in keys:
-                        status, _tag, info = evaluate_key(k, catalog, current_cab, majority_loc)
-                        row = {
-                            "الصورة": uf.name,
-                            "GN": f"GN:{k}",
-                            "العنوان": (info or {}).get("title", "—"),
-                            "المؤلف": (info or {}).get("author", "—"),
-                            "القسم": (info or {}).get("department", "—"),
-                            "الدولاب": (info or {}).get("location", "—"),
-                            "الحالة": status,
-                            "التكرار": counts[k],
-                            "المستخدم": st.session_state.logged_in_user,
-                            "الوقت": time.strftime("%H:%M:%S"),
-                        }
-                        img_rows.append(row)
-                        all_rows.append(row)
-                    st.dataframe(pd.DataFrame(img_rows), use_container_width=True, hide_index=True)
+            if not keys:
+                scan_records.append({
+                    "name": uf.name,
+                    "rgb": rgb_img,
+                    "rows": [],
+                })
+            else:
+                img_rows = []
+                for k in keys:
+                    status, _tag, info = evaluate_key(k, catalog, current_cab, majority_loc)
+                    row = {
+                        "الصورة": uf.name,
+                        "GN": f"GN:{k}",
+                        "العنوان": (info or {}).get("title", "—"),
+                        "المؤلف": (info or {}).get("author", "—"),
+                        "القسم": (info or {}).get("department", "—"),
+                        "الدولاب": (info or {}).get("location", "—"),
+                        "الحالة": status,
+                        "التكرار": counts[k],
+                        "المستخدم": st.session_state.logged_in_user,
+                        "الوقت": time.strftime("%H:%M:%S"),
+                    }
+                    img_rows.append(row)
+                    all_rows.append(row)
+                scan_records.append({
+                    "name": uf.name,
+                    "rgb": rgb_img,
+                    "rows": img_rows,
+                })
+
+        st.session_state.last_scan_rows = scan_records
 
         if all_rows:
             st.session_state.inventory_rows.extend(all_rows)
@@ -585,11 +646,34 @@ with tab1:
                 except Exception as ex:
                     st.warning(f"تعذر الحفظ التلقائي في ورقة Inventory: {ex}")
 
+    if st.session_state.last_scan_rows:
+        active_filter_1 = render_filter_buttons("tab1_filter_mode")
+        for rec in st.session_state.last_scan_rows:
+            col_img, col_tbl = st.columns([1, 1.6])
+            with col_img:
+                st.image(rec["rgb"], caption=rec["name"], use_container_width=True)
+            with col_tbl:
+                if not rec["rows"]:
+                    st.info(f"لم يتم التعرف على أرقام GN واضحة في {rec['name']}.")
+                else:
+                    df_img = filter_inventory_df(pd.DataFrame(rec["rows"]), active_filter_1)
+                    if df_img.empty:
+                        st.info("لا توجد صفوف مطابقة للتصفية المختارة في هذه الصورة.")
+                    else:
+                        st.dataframe(style_inventory_df(df_img), use_container_width=True, hide_index=True)
+
 with tab2:
     if st.session_state.inventory_rows:
-        df_inv = pd.DataFrame(st.session_state.inventory_rows)
-        st.dataframe(df_inv, use_container_width=True, hide_index=True)
-        csv_bytes = df_inv.to_csv(index=False).encode("utf-8-sig")
+        active_filter_2 = render_filter_buttons("tab2_filter_mode")
+        df_inv_all = pd.DataFrame(st.session_state.inventory_rows)
+        df_inv_view = filter_inventory_df(df_inv_all, active_filter_2)
+
+        if df_inv_view.empty:
+            st.info("لا توجد عناصر مطابقة للتصفية المختارة في سجل الجلسة الحالية.")
+        else:
+            st.dataframe(style_inventory_df(df_inv_view), use_container_width=True, hide_index=True)
+
+        csv_bytes = df_inv_all.to_csv(index=False).encode("utf-8-sig")
         st.download_button(
             "⬇️ تنزيل تقرير الجرد (CSV)",
             data=csv_bytes,
@@ -598,6 +682,7 @@ with tab2:
         )
         if st.button("🗑️ مسح سجل الجلسة الحالية"):
             st.session_state.inventory_rows = []
+            st.session_state.last_scan_rows = []
             st.rerun()
     else:
         st.info("لا توجد عناصر مجرودة في هذه الجلسة بعد.")
@@ -610,36 +695,4 @@ with tab3:
     with st.form("new_book_form"):
         c1, c2 = st.columns(2)
         with c1:
-            new_gn = st.text_input("الرقم العام (GN) *")
-            new_title = st.text_input("العنوان *")
-            new_author = st.text_input("المؤلف")
-        with c2:
-            new_dept = st.selectbox("القسم", options=departments_list, index=default_dept_idx)
-            new_loc = st.text_input("الدولاب / مكان الكتاب (location) *")
-            new_shelf = st.text_input("الرف (shelf)")
-        submitted = st.form_submit_button("💾 حفظ المقتنى", type="primary")
-
-    if submitted:
-        k = norm_gn(new_gn)
-        if not gn_len_ok(k) or not new_title.strip() or not new_loc.strip():
-            st.error("يرجى إدخال رقم GN صحيح (1-5 خانات) والعنوان والدولاب.")
-        else:
-            record = {
-                "GN": k,
-                "location": new_loc.strip(),
-                "title": new_title.strip(),
-                "author": new_author.strip(),
-                "department": str(new_dept).strip(),
-                "shelf": new_shelf.strip(),
-                "added_by": st.session_state.logged_in_user,
-                "updated_at": time.strftime("%Y-%m-%d %H:%M"),
-            }
-            st.session_state.catalog[k] = record
-            if st.session_state.gs_ws is not None:
-                try:
-                    append_to_gsheets(st.session_state.gs_ws, record)
-                    st.success(f"تمت إضافة GN:{k} وحفظه في Google Sheets.")
-                except Exception as ex:
-                    st.warning(f"أُضيف في الجلسة ولكن تعذر الحفظ في Google Sheets: {ex}")
-            else:
-                st.success(f"تمت إضافة GN:{k} في الجلسة الحالية.")
+            new_gn = st.text_
