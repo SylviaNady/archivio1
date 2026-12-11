@@ -42,12 +42,28 @@ LOC_NAMES = ("location", "loc", "الدولاب", "رقم الدولاب", "مك
 SHELF_NAMES = ("shelf", "الرف", "رقم الرف", "shelf no", "shelf_no")
 TITLE_NAMES = ("title", "العنوان", "عنوان الكتاب", "اسم الكتاب", "book title")
 AUTHOR_NAMES = ("author", "authors", "المؤلف", "اسم المؤلف", "المؤلفون")
-DEPT_NAMES = ("department", "departments", "dept", "القسم", "اسم القسم")
+DEPT_NAMES = ("departments", "department", "dept", "القسم", "اسم القسم")
 GN_NAMES = ("gn", "g.n", "g n", "الرقم العام", "رقم عام", "رقم الكتاب العام", "الرقم")
 
 GN_MIN_DIGITS = 1
 GN_MAX_DIGITS = 5
 FUZZY_MIN_DIGITS = 5
+
+DEFAULT_DEPARTMENTS = [
+    "Civil eng",
+    "Naval eng.",
+    "Electrical eng",
+    "Mechanical Power",
+    "Arch Eng.",
+]
+
+
+def _clean_text(val):
+    if val is None:
+        return ""
+    s = str(val).translate(ARABIC_DIGITS).strip()
+    s = re.sub(r"\.0+$", "", s)
+    return s.strip()
 
 
 def norm_gn(value):
@@ -113,6 +129,16 @@ def find_col(cols, names, contains=()):
     return None
 
 
+def _find_file_case_insensitive(filename):
+    if os.path.exists(filename):
+        return filename
+    target = filename.lower()
+    for fname in os.listdir("."):
+        if fname.lower() == target:
+            return fname
+    return None
+
+
 @st.cache_resource
 def get_rapid_ocr():
     if RapidOCR is None:
@@ -133,7 +159,6 @@ def _extract_from_ocr_items(out, known):
     keys = []
     texts = [str(item[1] or "").strip() for item in (out or []) if item and len(item) >= 2]
 
-    # فحص كل سطر منفرد + دمج كل سطرين متتاليين (للحالات التي ينفصل فيها GN عن الرقم في سطرين)
     candidates = list(texts)
     for i in range(len(texts) - 1):
         candidates.append(f"{texts[i]} {texts[i + 1]}")
@@ -149,7 +174,6 @@ def _extract_from_ocr_items(out, known):
                     k = fk
             keys.append(k)
 
-    # استرجاع ذكي: أي رقم مطابق للفهرس المعروف وموجود في أسطر OCR حتى لو سقطت حروف GN
     if known:
         for txt in texts:
             cleaned = _digits(txt.translate(ARABIC_DIGITS))
@@ -168,7 +192,6 @@ def ocr_image_gn(bgr_img, known):
     scale = min(1.0, 2600.0 / max(h, w))
     base = cv2.resize(bgr_img, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1 else bgr_img
 
-    # تجهيز نسختين: الصورة الكاملة + الشريط السفلي مكبّرًا (حيث تتركز ملصقات GN)
     bh, _ = base.shape[:2]
     bottom_strip = base[int(bh * 0.45):, :]
     bottom_up = cv2.resize(bottom_strip, None, fx=1.6, fy=1.6, interpolation=cv2.INTER_CUBIC)
@@ -194,8 +217,42 @@ def ocr_image_gn(bgr_img, known):
 
 
 # ======================================================================
-# تحميل بيانات الكتب (من Google Sheets عبر st.secrets أو من GN.xlsx)
+# تحميل المستخدمين والأقسام والكتالوج
 # ======================================================================
+def _df_to_users(df):
+    if df is None or df.empty:
+        return {}
+    cols = {str(c).strip().lower(): c for c in df.columns}
+    u_col = find_col(cols, ("username", "user", "اسم المستخدم", "المستخدم"))
+    p_col = find_col(cols, ("password", "pass", "كلمة المرور", "الباسورد"))
+    if u_col is None or p_col is None:
+        return {}
+
+    users = {}
+    for _, r in df.dropna(subset=[u_col, p_col]).iterrows():
+        u = _clean_text(r[u_col])
+        p = _clean_text(r[p_col])
+        if u and p:
+            users[u.lower()] = {"username": u, "password": p}
+    return users
+
+
+def _df_to_departments(df):
+    if df is None or df.empty:
+        return list(DEFAULT_DEPARTMENTS)
+    cols = {str(c).strip().lower(): c for c in df.columns}
+    d_col = find_col(cols, DEPT_NAMES)
+    if d_col is None:
+        d_col = df.columns[0]
+
+    depts = []
+    for val in df[d_col].dropna().tolist():
+        name = re.sub(r"\s+", " ", str(val or "").strip())
+        if name and name not in depts:
+            depts.append(name)
+    return depts or list(DEFAULT_DEPARTMENTS)
+
+
 def _df_to_catalog(df):
     cols = {str(c).strip().lower(): c for c in df.columns}
     gn_c = find_col(cols, GN_NAMES)
@@ -236,7 +293,7 @@ def has_gsheets_secrets():
     )
 
 
-def load_catalog_from_gsheets():
+def get_gsheets_client_and_sheet():
     scopes = [
         "https://www.googleapis.com/auth/spreadsheets",
         "https://www.googleapis.com/auth/drive",
@@ -247,6 +304,74 @@ def load_catalog_from_gsheets():
     creds = Credentials.from_service_account_info(sa_info, scopes=scopes)
     client = gspread.authorize(creds)
     sh = client.open_by_url(st.secrets["gsheet_url"])
+    return client, sh
+
+
+def load_users_data():
+    users = {}
+    users_file = _find_file_case_insensitive("users.xlsx")
+    if users_file:
+        try:
+            users.update(_df_to_users(pd.read_excel(users_file, dtype=str)))
+        except Exception:
+            pass
+
+    if has_gsheets_secrets():
+        try:
+            _, sh = get_gsheets_client_and_sheet()
+            ws_u = sh.worksheet("Users")
+            gs_users = _df_to_users(pd.DataFrame(ws_u.get_all_records()))
+            if gs_users:
+                users.update(gs_users)
+        except Exception:
+            pass
+    return users
+
+
+def load_departments_data():
+    depts = list(DEFAULT_DEPARTMENTS)
+    dept_file = _find_file_case_insensitive("Departments.xlsx")
+    if dept_file:
+        try:
+            loaded = _df_to_departments(pd.read_excel(dept_file, dtype=str))
+            if loaded:
+                depts = loaded
+        except Exception:
+            pass
+
+    if has_gsheets_secrets():
+        try:
+            _, sh = get_gsheets_client_and_sheet()
+            ws_d = sh.worksheet("Departments")
+            gs_depts = _df_to_departments(pd.DataFrame(ws_d.get_all_records()))
+            if gs_depts:
+                depts = gs_depts
+        except Exception:
+            pass
+    return depts
+
+
+def log_user_login(username):
+    entry = {
+        "username": username,
+        "login_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    st.session_state.login_history.append(entry)
+    if has_gsheets_secrets():
+        try:
+            _, sh = get_gsheets_client_and_sheet()
+            try:
+                log_ws = sh.worksheet("Login_Logs")
+            except Exception:
+                log_ws = sh.add_worksheet(title="Login_Logs", rows=1000, cols=5)
+                log_ws.append_row(["username", "login_at"], value_input_option="USER_ENTERED")
+            log_ws.append_row([entry["username"], entry["login_at"]], value_input_option="USER_ENTERED")
+        except Exception:
+            pass
+
+
+def load_catalog_from_gsheets():
+    _, sh = get_gsheets_client_and_sheet()
     ws = sh.sheet1
     df = pd.DataFrame(ws.get_all_records())
     return _df_to_catalog(df), sh, ws
@@ -286,10 +411,14 @@ def evaluate_key(key, book_info, current_cabinet="", shelf_majority=None):
 
 
 # ======================================================================
-# واجهة المستخدم على الويب
+# تهيئة الجلسة وتسجيل الدخول
 # ======================================================================
-st.title("📚 نظام التعرف على كتب المكتبة الجامعية — نسخة الويب")
-
+if "logged_in_user" not in st.session_state:
+    st.session_state.logged_in_user = None
+if "login_history" not in st.session_state:
+    st.session_state.login_history = []
+if "departments" not in st.session_state:
+    st.session_state.departments = load_departments_data()
 if "catalog" not in st.session_state:
     st.session_state.catalog = {}
 if "inventory_rows" not in st.session_state:
@@ -300,6 +429,37 @@ if "gs_ws" not in st.session_state:
     st.session_state.gs_ws = None
 if "auto_loaded_gs" not in st.session_state:
     st.session_state.auto_loaded_gs = False
+
+users_db = load_users_data()
+
+if not st.session_state.logged_in_user:
+    st.title("🔐 تسجيل الدخول — نظام مكتبة الكتب الجامعية")
+    if not users_db:
+        st.error("تعذر العثور على بيانات المستخدمين. تأكد من رفع users.xlsx أو ضبط ورقة Users.")
+        st.stop()
+
+    with st.form("login_form"):
+        u_input = st.text_input("اسم المستخدم (username)")
+        p_input = st.text_input("كلمة المرور (password)", type="password")
+        login_btn = st.form_submit_button("دخول", type="primary")
+
+    if login_btn:
+        u_clean = _clean_text(u_input).lower()
+        p_clean = _clean_text(p_input)
+        rec = users_db.get(u_clean)
+        if rec and rec["password"] == p_clean:
+            st.session_state.logged_in_user = rec["username"]
+            log_user_login(rec["username"])
+            st.rerun()
+        else:
+            st.error("اسم المستخدم أو كلمة المرور غير صحيحة.")
+    st.stop()
+
+
+# ======================================================================
+# واجهة المستخدم الرئيسية بعد تسجيل الدخول
+# ======================================================================
+st.title("📚 نظام التعرف على كتب المكتبة الجامعية — نسخة الويب")
 
 if has_gsheets_secrets() and not st.session_state.auto_loaded_gs and not st.session_state.catalog:
     st.session_state.auto_loaded_gs = True
@@ -312,6 +472,12 @@ if has_gsheets_secrets() and not st.session_state.auto_loaded_gs and not st.sess
         pass
 
 with st.sidebar:
+    st.markdown(f"**المستخدم الحالي:** `{st.session_state.logged_in_user}`")
+    if st.button("🚪 تسجيل الخروج", use_container_width=True):
+        st.session_state.logged_in_user = None
+        st.rerun()
+
+    st.divider()
     st.header("الإعدادات والبيانات")
     current_cab = st.text_input("رقم الدولاب الحالي (اختياري)", value="")
     search_gn = st.text_input("بحث برقم GN (مثال: 12345 أو GN12345)", value="")
@@ -323,6 +489,7 @@ with st.sidebar:
                 st.session_state.catalog = cat
                 st.session_state.gs_sh = sh
                 st.session_state.gs_ws = ws
+                st.session_state.departments = load_departments_data()
                 st.success(f"تم تحميل {len(cat)} كتاب من Google Sheets.")
             except Exception as ex:
                 st.error(f"تعذر الاتصال بـ Google Sheets: {ex}")
@@ -337,14 +504,17 @@ with st.sidebar:
             st.success(f"تم تحميل {len(st.session_state.catalog)} كتاب من الملف.")
         except Exception as ex:
             st.error(f"خطأ في قراءة ملف الإكسل: {ex}")
-    elif not st.session_state.catalog and os.path.exists("GN.xlsx"):
-        try:
-            st.session_state.catalog = _df_to_catalog(pd.read_excel("GN.xlsx", dtype=str))
-        except Exception:
-            pass
+    elif not st.session_state.catalog:
+        gn_file = _find_file_case_insensitive("GN.xlsx")
+        if gn_file:
+            try:
+                st.session_state.catalog = _df_to_catalog(pd.read_excel(gn_file, dtype=str))
+            except Exception:
+                pass
 
 catalog = st.session_state.catalog
 known_keys = set(catalog.keys())
+departments_list = st.session_state.departments or list(DEFAULT_DEPARTMENTS)
 
 if search_gn.strip():
     q = norm_gn(search_gn)
@@ -392,6 +562,7 @@ with tab1:
                             "الدولاب": (info or {}).get("location", "—"),
                             "الحالة": status,
                             "التكرار": counts[k],
+                            "المستخدم": st.session_state.logged_in_user,
                             "الوقت": time.strftime("%H:%M:%S"),
                         }
                         img_rows.append(row)
@@ -406,7 +577,7 @@ with tab1:
                     try:
                         inv_ws = sh.worksheet("Inventory")
                     except Exception:
-                        inv_ws = sh.add_worksheet(title="Inventory", rows=1000, cols=10)
+                        inv_ws = sh.add_worksheet(title="Inventory", rows=1000, cols=11)
                         inv_ws.append_row(list(all_rows[0].keys()), value_input_option="USER_ENTERED")
                     for r in all_rows:
                         inv_ws.append_row(list(r.values()), value_input_option="USER_ENTERED")
@@ -432,6 +603,10 @@ with tab2:
         st.info("لا توجد عناصر مجرودة في هذه الجلسة بعد.")
 
 with tab3:
+    default_dept_idx = 0
+    if "Electrical eng" in departments_list:
+        default_dept_idx = departments_list.index("Electrical eng")
+
     with st.form("new_book_form"):
         c1, c2 = st.columns(2)
         with c1:
@@ -439,7 +614,7 @@ with tab3:
             new_title = st.text_input("العنوان *")
             new_author = st.text_input("المؤلف")
         with c2:
-            new_dept = st.text_input("القسم", value="Electrical eng")
+            new_dept = st.selectbox("القسم", options=departments_list, index=default_dept_idx)
             new_loc = st.text_input("الدولاب / مكان الكتاب (location) *")
             new_shelf = st.text_input("الرف (shelf)")
         submitted = st.form_submit_button("💾 حفظ المقتنى", type="primary")
@@ -454,8 +629,9 @@ with tab3:
                 "location": new_loc.strip(),
                 "title": new_title.strip(),
                 "author": new_author.strip(),
-                "department": new_dept.strip(),
+                "department": str(new_dept).strip(),
                 "shelf": new_shelf.strip(),
+                "added_by": st.session_state.logged_in_user,
                 "updated_at": time.strftime("%Y-%m-%d %H:%M"),
             }
             st.session_state.catalog[k] = record
