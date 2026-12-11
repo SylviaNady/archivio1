@@ -66,6 +66,19 @@ def _clean_text(val):
     return s.strip()
 
 
+def _normalize_private_key(raw_key):
+    if not raw_key:
+        return ""
+    k = str(raw_key).replace("\r\n", "\n").replace("\\n", "\n").strip()
+    start_marker = "-----BEGIN PRIVATE KEY-----"
+    end_marker = "-----END PRIVATE KEY-----"
+    if start_marker in k and end_marker in k:
+        start_idx = k.index(start_marker)
+        end_idx = k.index(end_marker) + len(end_marker)
+        k = k[start_idx:end_idx]
+    return k + "\n"
+
+
 def norm_gn(value):
     s = str(value or "").strip().upper().replace("GN", "").translate(ARABIC_DIGITS)
     s = re.sub(r"\.0+$", "", s)
@@ -155,32 +168,110 @@ def uploaded_to_bgr(uploaded_file):
     return cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
 
 
-def _extract_from_ocr_items(out, known):
-    keys = []
-    texts = [str(item[1] or "").strip() for item in (out or []) if item and len(item) >= 2]
+def _poly_to_bbox(poly):
+    pts = np.array(poly, dtype=np.float32).reshape(-1, 2)
+    x1 = int(np.min(pts[:, 0]))
+    y1 = int(np.min(pts[:, 1]))
+    x2 = int(np.max(pts[:, 0]))
+    y2 = int(np.max(pts[:, 1]))
+    return (x1, y1, x2, y2)
 
-    candidates = list(texts)
-    for i in range(len(texts) - 1):
-        candidates.append(f"{texts[i]} {texts[i + 1]}")
 
-    for txt in candidates:
-        for raw_n in gn_numbers(txt):
-            k = norm_gn(raw_n)
-            if not gn_len_ok(k):
-                continue
-            if k not in known and len(k) >= FUZZY_MIN_DIGITS:
-                fk = fuzzy_match(k, known)
-                if fk:
-                    k = fk
-            keys.append(k)
+def _map_bbox_to_base(bbox, rot_code, rot_shape, is_bottom_strip, bottom_y_start, bottom_scale, base_shape):
+    x1, y1, x2, y2 = bbox
+    rh, rw = rot_shape[:2]
 
+    # إرجاع الإحداثيات من الصورة المدورة إلى اتجاه img_variant قبل التدوير
+    if rot_code == cv2.ROTATE_90_CLOCKWISE:
+        # rot[r, c] = src[vh - 1 - c, r]
+        ox1, oy1 = y1, (rw - 1 - x2)
+        ox2, oy2 = y2, (rw - 1 - x1)
+    elif rot_code == cv2.ROTATE_90_COUNTERCLOCKWISE:
+        # rot[r, c] = src[c, vw - 1 - r]
+        ox1, oy1 = (rh - 1 - y2), x1
+        ox2, oy2 = (rh - 1 - y1), x2
+    elif rot_code == cv2.ROTATE_180:
+        # rot[r, c] = src[vh - 1 - r, vw - 1 - c]
+        ox1, oy1 = (rw - 1 - x2), (rh - 1 - y2)
+        ox2, oy2 = (rw - 1 - x1), (rh - 1 - y1)
+    else:
+        ox1, oy1, ox2, oy2 = x1, y1, x2, y2
+
+    # إذا كانت من الشريط السفلي المكبّر، نرجعها لمقياس base وإحداثياته
+    if is_bottom_strip:
+        bx1 = int(ox1 / bottom_scale)
+        by1 = int(bottom_y_start + (oy1 / bottom_scale))
+        bx2 = int(ox2 / bottom_scale)
+        by2 = int(bottom_y_start + (oy2 / bottom_scale))
+    else:
+        bx1, by1, bx2, by2 = int(ox1), int(oy1), int(ox2), int(oy2)
+
+    bh, bw = base_shape[:2]
+    bx1 = max(0, min(bw - 1, bx1))
+    bx2 = max(0, min(bw - 1, bx2))
+    by1 = max(0, min(bh - 1, by1))
+    by2 = max(0, min(bh - 1, by2))
+    return (bx1, by1, bx2, by2)
+
+
+def _union_bboxes(boxes):
+    if not boxes:
+        return None
+    x1 = min(b[0] for b in boxes)
+    y1 = min(b[1] for b in boxes)
+    x2 = max(b[2] for b in boxes)
+    y2 = max(b[3] for b in boxes)
+    return (x1, y1, x2, y2)
+
+
+def _extract_from_ocr_items_with_boxes(out, known, rot_code, rot_shape, is_bottom_strip, bottom_y_start, bottom_scale, base_shape):
+    detections = []
+    entries = []
+    for item in (out or []):
+        if not item or len(item) < 2:
+            continue
+        poly = item[0]
+        txt = str(item[1] or "").strip()
+        if not txt:
+            continue
+        bbox = _map_bbox_to_base(
+            _poly_to_bbox(poly),
+            rot_code,
+            rot_shape,
+            is_bottom_strip,
+            bottom_y_start,
+            bottom_scale,
+            base_shape,
+        )
+        entries.append((txt, bbox))
+
+    # 1) سطر واحد + دمج كل سطرين متتاليين
+    for i, (txt, bbox) in enumerate(entries):
+        pair_texts = [(txt, [bbox])]
+        if i + 1 < len(entries):
+            pair_texts.append((f"{txt} {entries[i + 1][0]}", [bbox, entries[i + 1][1]]))
+
+        for cand_txt, src_boxes in pair_texts:
+            for raw_n in gn_numbers(cand_txt):
+                k = norm_gn(raw_n)
+                if not gn_len_ok(k):
+                    continue
+                if k not in known and len(k) >= FUZZY_MIN_DIGITS:
+                    fk = fuzzy_match(k, known)
+                    if fk:
+                        k = fk
+                ub = _union_bboxes(src_boxes)
+                if ub:
+                    detections.append((k, ub))
+
+    # 2) استرجاع ذكي للأرقام المعروفة في الفهرس
     if known:
-        for txt in texts:
+        for txt, bbox in entries:
             cleaned = _digits(txt.translate(ARABIC_DIGITS))
-            if len(cleaned) >= 4 and cleaned in known and cleaned not in keys:
-                keys.append(cleaned)
+            if len(cleaned) >= 4 and cleaned in known:
+                detections.append((cleaned, bbox))
 
-    return keys
+    return detections
 
 
 def ocr_image_gn(bgr_img, known):
@@ -193,11 +284,20 @@ def ocr_image_gn(bgr_img, known):
     base = cv2.resize(bgr_img, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1 else bgr_img
 
     bh, _ = base.shape[:2]
-    bottom_strip = base[int(bh * 0.45):, :]
-    bottom_up = cv2.resize(bottom_strip, None, fx=1.6, fy=1.6, interpolation=cv2.INTER_CUBIC)
+    bottom_y_start = int(bh * 0.45)
+    bottom_scale = 1.6
+    bottom_strip = base[bottom_y_start:, :]
+    bottom_up = cv2.resize(bottom_strip, None, fx=bottom_scale, fy=bottom_scale, interpolation=cv2.INTER_CUBIC)
 
     found_keys = []
-    for img_variant in (base, bottom_up):
+    key_boxes = {}
+
+    variants = [
+        (base, False),
+        (bottom_up, True),
+    ]
+
+    for img_variant, is_bottom in variants:
         for code in ROT_CODES:
             rot = img_variant if code is None else cv2.rotate(img_variant, code)
             try:
@@ -206,14 +306,79 @@ def ocr_image_gn(bgr_img, known):
                 out = eng(rot)
             if isinstance(out, tuple):
                 out = out[0]
-            found_keys.extend(_extract_from_ocr_items(out, known))
+
+            dets = _extract_from_ocr_items_with_boxes(
+                out,
+                known,
+                code,
+                rot.shape,
+                is_bottom,
+                bottom_y_start,
+                bottom_scale,
+                base.shape,
+            )
+            for k, bbox in dets:
+                found_keys.append(k)
+                key_boxes.setdefault(k, []).append(bbox)
 
     counts = Counter(found_keys)
     ordered = []
     for k in found_keys:
         if k not in ordered:
             ordered.append(k)
-    return ordered, counts
+    return ordered, counts, base, key_boxes
+
+
+def draw_gn_pointer(base_bgr, key_boxes, selected_key=None):
+    canvas = base_bgr.copy()
+    h, w = canvas.shape[:2]
+    if not selected_key or selected_key not in key_boxes or not key_boxes[selected_key]:
+        return cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB)
+
+    # رسم إشارات خفيفة لباقي الأرقام المعروفة
+    for k, boxes in key_boxes.items():
+        if k == selected_key:
+            continue
+        for (x1, y1, x2, y2) in boxes:
+            cv2.rectangle(canvas, (x1, y1), (x2, y2), (255, 190, 0), 2)
+
+    # اختيار أفضل صندوق للرقم المختار ورسم دائرة وسهم واضحين عليه
+    x1, y1, x2, y2 = key_boxes[selected_key][0]
+    cx = int((x1 + x2) / 2)
+    cy = int((y1 + y2) / 2)
+    radius = max(18, int(max(x2 - x1, y2 - y1) * 0.65))
+
+    # دائرة حمراء/برتقالية واضحة حول الملصق
+    cv2.circle(canvas, (cx, cy), radius, (0, 0, 255), 4)
+
+    # تحديد نقطة بداية السهم من خارج الدائرة
+    start_x = min(w - 15, cx + radius + int(w * 0.08))
+    start_y = max(25, cy - radius - int(h * 0.06))
+    if start_x - cx < radius + 12:
+        start_x = max(15, cx - radius - int(w * 0.08))
+
+    # حساب نقطة نهاية السهم على حافة الدائرة باتجاه المركز
+    dx = cx - start_x
+    dy = cy - start_y
+    dist = max(1.0, (dx ** 2 + dy ** 2) ** 0.5)
+    tip_x = int(cx - (dx / dist) * radius)
+    tip_y = int(cy - (dy / dist) * radius)
+
+    cv2.arrowedLine(canvas, (start_x, start_y), (tip_x, tip_y), (0, 0, 255), 4, tipLength=0.22)
+
+    label = f"GN:{selected_key}"
+    font_scale = max(0.65, min(1.3, w / 1400.0))
+    thickness = 2
+    (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, font_scale, thickness)
+    box_x1 = max(5, min(w - tw - 14, start_x - 6))
+    box_y1 = max(5, start_y - th - 12)
+    box_x2 = min(w - 5, box_x1 + tw + 12)
+    box_y2 = min(h - 5, box_y1 + th + 10)
+
+    cv2.rectangle(canvas, (box_x1, box_y1), (box_x2, box_y2), (0, 0, 255), -1)
+    cv2.putText(canvas, label, (box_x1 + 6, box_y2 - 5), cv2.FONT_HERSHEY_SIMPLEX, font_scale, (255, 255, 255), thickness)
+
+    return cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB)
 
 
 # ======================================================================
@@ -299,8 +464,8 @@ def get_gsheets_client_and_sheet():
         "https://www.googleapis.com/auth/drive",
     ]
     sa_info = dict(st.secrets["gcp_service_account"])
-    if "private_key" in sa_info and isinstance(sa_info["private_key"], str):
-        sa_info["private_key"] = sa_info["private_key"].replace("\\n", "\n")
+    if "private_key" in sa_info:
+        sa_info["private_key"] = _normalize_private_key(sa_info["private_key"])
     creds = Credentials.from_service_account_info(sa_info, scopes=scopes)
     client = gspread.authorize(creds)
     sh = client.open_by_url(st.secrets["gsheet_url"])
@@ -593,15 +758,16 @@ with tab1:
         scan_records = []
         for uf in files:
             bgr = uploaded_to_bgr(uf)
-            rgb_img = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-            keys, counts = ocr_image_gn(bgr, known_keys)
+            keys, counts, base_bgr, key_boxes = ocr_image_gn(bgr, known_keys)
             locs_in_img = [catalog[k]["location"] for k in keys if k in catalog and catalog[k].get("location")]
             majority_loc = Counter(locs_in_img).most_common(1)[0][0] if locs_in_img else None
 
             if not keys:
                 scan_records.append({
                     "name": uf.name,
-                    "rgb": rgb_img,
+                    "base_bgr": base_bgr,
+                    "key_boxes": key_boxes,
+                    "keys": [],
                     "rows": [],
                 })
             else:
@@ -624,7 +790,9 @@ with tab1:
                     all_rows.append(row)
                 scan_records.append({
                     "name": uf.name,
-                    "rgb": rgb_img,
+                    "base_bgr": base_bgr,
+                    "key_boxes": key_boxes,
+                    "keys": keys,
                     "rows": img_rows,
                 })
 
@@ -648,19 +816,47 @@ with tab1:
 
     if st.session_state.last_scan_rows:
         active_filter_1 = render_filter_buttons("tab1_filter_mode")
-        for rec in st.session_state.last_scan_rows:
+        for idx, rec in enumerate(st.session_state.last_scan_rows):
             col_img, col_tbl = st.columns([1, 1.6])
-            with col_img:
-                st.image(rec["rgb"], caption=rec["name"], use_container_width=True)
             with col_tbl:
                 if not rec["rows"]:
                     st.info(f"لم يتم التعرف على أرقام GN واضحة في {rec['name']}.")
+                    selected_key = None
                 else:
-                    df_img = filter_inventory_df(pd.DataFrame(rec["rows"]), active_filter_1)
+                    df_img = filter_inventory_df(pd.DataFrame(rec["rows"]), active_filter_1).reset_index(drop=True)
                     if df_img.empty:
                         st.info("لا توجد صفوف مطابقة للتصفية المختارة في هذه الصورة.")
+                        selected_key = None
                     else:
-                        st.dataframe(style_inventory_df(df_img), use_container_width=True, hide_index=True)
+                        options_gn = [str(x).replace("GN:", "") for x in df_img["GN"].tolist()]
+                        picked_gn = st.selectbox(
+                            "🎯 اختر رقم GN للتأشير عليه بسهم ودائرة في الصورة:",
+                            options=["— بدون تأشير —"] + options_gn,
+                            key=f"pick_gn_{idx}",
+                        )
+                        selected_key = None if picked_gn == "— بدون تأشير —" else picked_gn
+
+                        try:
+                            event = st.dataframe(
+                                style_inventory_df(df_img),
+                                use_container_width=True,
+                                hide_index=True,
+                                on_select="rerun",
+                                selection_mode="single-row",
+                                key=f"tbl_scan_{idx}",
+                            )
+                            sel_rows = getattr(getattr(event, "selection", None), "rows", []) or []
+                            if sel_rows:
+                                row_idx = sel_rows[0]
+                                if 0 <= row_idx < len(df_img):
+                                    selected_key = str(df_img.loc[row_idx, "GN"]).replace("GN:", "")
+                        except TypeError:
+                            st.dataframe(style_inventory_df(df_img), use_container_width=True, hide_index=True)
+
+            with col_img:
+                annotated_rgb = draw_gn_pointer(rec["base_bgr"], rec["key_boxes"], selected_key=selected_key)
+                caption_txt = f"{rec['name']} — التأشير على GN:{selected_key}" if selected_key else rec["name"]
+                st.image(annotated_rgb, caption=caption_txt, use_container_width=True)
 
 with tab2:
     if st.session_state.inventory_rows:
