@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import hashlib
 import os
 import re
 import time
@@ -48,6 +49,8 @@ GN_NAMES = ("gn", "g.n", "g n", "الرقم العام", "رقم عام", "رق�
 GN_MIN_DIGITS = 1
 GN_MAX_DIGITS = 5
 FUZZY_MIN_DIGITS = 5
+MAX_OCR_SIDE = 1600
+MAX_BATCH_FILES = 5
 
 DEFAULT_DEPARTMENTS = [
     "Civil eng",
@@ -156,15 +159,27 @@ def _find_file_case_insensitive(filename):
 def get_rapid_ocr():
     if RapidOCR is None:
         return None
+    threads = min(2, max(1, (os.cpu_count() or 2) // 2))
     try:
-        return RapidOCR(intra_op_num_threads=max(1, os.cpu_count() or 1), inter_op_num_threads=1)
+        return RapidOCR(intra_op_num_threads=threads, inter_op_num_threads=1)
     except Exception:
         return RapidOCR()
 
 
-def uploaded_to_bgr(uploaded_file):
+def _image_hash(bgr_img):
+    ok, buf = cv2.imencode(".jpg", bgr_img, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+    data = buf.tobytes() if ok else bgr_img.tobytes()
+    return hashlib.sha256(data).hexdigest()
+
+
+def uploaded_to_bgr(uploaded_file, max_side=MAX_OCR_SIDE):
     img = Image.open(uploaded_file)
     img = ImageOps.exif_transpose(img).convert("RGB")
+    if max_side:
+        w, h = img.size
+        if max(w, h) > max_side:
+            scale = max_side / float(max(w, h))
+            img = img.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.LANCZOS)
     return cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
 
 
@@ -267,20 +282,11 @@ def _extract_from_ocr_items_with_boxes(out, known, rot_code, rot_shape, is_botto
     return detections
 
 
-def ocr_image_gn(bgr_img, known):
-    eng = get_rapid_ocr()
-    if eng is None:
-        raise RuntimeError("محرك RapidOCR غير متوفر. تأكد من تثبيت rapidocr-onnxruntime و onnxruntime.")
-
-    h, w = bgr_img.shape[:2]
-    scale = min(1.0, 1900.0 / max(h, w))
-    base = cv2.resize(bgr_img, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1 else bgr_img
-
+def _run_ocr_passes(eng, base, known, rot_codes, allow_bottom_fallback=True):
     found_keys = []
     key_boxes = {}
 
-    # المرحلة 1: مسح الصورة الأساسية عبر زوايا التدوير
-    for code in ROT_CODES:
+    for code in rot_codes:
         rot = base if code is None else cv2.rotate(base, code)
         try:
             out = eng(rot, use_cls=False)
@@ -303,15 +309,14 @@ def ocr_image_gn(bgr_img, known):
             found_keys.append(k)
             key_boxes.setdefault(k, []).append(bbox)
 
-    # المرحلة 2: فحص الشريط السفلي مكبّرًا فقط إذا لم يُعثر على نتائج في المرحلة الأولى
-    if not found_keys:
+    if allow_bottom_fallback and not found_keys:
         bh, _ = base.shape[:2]
         bottom_y_start = int(bh * 0.45)
-        bottom_scale = 1.4
+        bottom_scale = 1.35
         bottom_strip = base[bottom_y_start:, :]
         bottom_up = cv2.resize(bottom_strip, None, fx=bottom_scale, fy=bottom_scale, interpolation=cv2.INTER_LINEAR)
 
-        for code in (None, cv2.ROTATE_90_CLOCKWISE, cv2.ROTATE_90_COUNTERCLOCKWISE):
+        for code in (None, cv2.ROTATE_90_CLOCKWISE):
             rot = bottom_up if code is None else cv2.rotate(bottom_up, code)
             try:
                 out = eng(rot, use_cls=False)
@@ -339,7 +344,53 @@ def ocr_image_gn(bgr_img, known):
     for k in found_keys:
         if k not in ordered:
             ordered.append(k)
-    return ordered, counts, base, key_boxes
+    return ordered, counts, key_boxes
+
+
+@st.cache_data(show_spinner=False, max_entries=64)
+def _cached_ocr_core(img_hash, bgr_bytes, shape, known_tuple, fast_mode):
+    eng = get_rapid_ocr()
+    if eng is None:
+        raise RuntimeError("محرك RapidOCR غير متوفر. تأكد من تثبيت rapidocr-onnxruntime و onnxruntime.")
+    bgr_img = np.frombuffer(bgr_bytes, dtype=np.uint8).reshape(shape)
+    h, w = bgr_img.shape[:2]
+    target_max = 1400.0 if fast_mode else 1750.0
+    scale = min(1.0, target_max / max(h, w))
+    base = cv2.resize(bgr_img, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1 else bgr_img
+
+    rot_codes = (None, cv2.ROTATE_90_CLOCKWISE) if fast_mode else tuple(ROT_CODES)
+    ordered, counts, key_boxes = _run_ocr_passes(
+        eng,
+        base,
+        set(known_tuple),
+        rot_codes=rot_codes,
+        allow_bottom_fallback=not fast_mode,
+    )
+    ok, enc = cv2.imencode(".jpg", base, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+    base_bytes = enc.tobytes() if ok else base.tobytes()
+    return ordered, dict(counts), key_boxes, base_bytes, bool(ok)
+
+
+def ocr_image_gn(bgr_img, known, fast_mode=True):
+    img_hash = _image_hash(bgr_img)
+    known_tuple = tuple(sorted(known or ()))
+    ordered, counts_dict, key_boxes, base_bytes, is_jpeg = _cached_ocr_core(
+        img_hash,
+        bgr_img.tobytes(),
+        bgr_img.shape,
+        known_tuple,
+        bool(fast_mode),
+    )
+    if is_jpeg:
+        arr = np.frombuffer(base_bytes, dtype=np.uint8)
+        base_bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    else:
+        h, w = bgr_img.shape[:2]
+        target_max = 1400.0 if fast_mode else 1750.0
+        scale = min(1.0, target_max / max(h, w))
+        bh, bw = (int(h * scale), int(w * scale)) if scale < 1 else (h, w)
+        base_bgr = np.frombuffer(base_bytes, dtype=np.uint8).reshape((bh, bw, 3))
+    return ordered, Counter(counts_dict), base_bgr, key_boxes
 
 
 def draw_gn_pointer(base_bgr, key_boxes, selected_key=None):
@@ -466,7 +517,8 @@ def has_gsheets_secrets():
     )
 
 
-def get_gsheets_client_and_sheet():
+@st.cache_resource(show_spinner=False)
+def _cached_gsheets_sheet(gsheet_url, sa_fingerprint):
     scopes = [
         "https://www.googleapis.com/auth/spreadsheets",
         "https://www.googleapis.com/auth/drive",
@@ -476,11 +528,18 @@ def get_gsheets_client_and_sheet():
         sa_info["private_key"] = _normalize_private_key(sa_info["private_key"])
     creds = Credentials.from_service_account_info(sa_info, scopes=scopes)
     client = gspread.authorize(creds)
-    sh = client.open_by_url(st.secrets["gsheet_url"])
-    return client, sh
+    return client, client.open_by_url(gsheet_url)
 
 
-def load_users_data():
+def get_gsheets_client_and_sheet():
+    gsheet_url = str(st.secrets["gsheet_url"])
+    sa_raw = str(dict(st.secrets["gcp_service_account"]))
+    fp = hashlib.sha256(sa_raw.encode("utf-8")).hexdigest()[:16]
+    return _cached_gsheets_sheet(gsheet_url, fp)
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _cached_users_data(gs_enabled, gs_fp):
     users = {}
     users_file = _find_file_case_insensitive("users.xlsx")
     if users_file:
@@ -489,7 +548,7 @@ def load_users_data():
         except Exception:
             pass
 
-    if has_gsheets_secrets():
+    if gs_enabled:
         try:
             _, sh = get_gsheets_client_and_sheet()
             ws_u = sh.worksheet("Users")
@@ -501,7 +560,14 @@ def load_users_data():
     return users
 
 
-def load_departments_data():
+def load_users_data():
+    gs_enabled = has_gsheets_secrets()
+    gs_fp = hashlib.sha256(str(st.secrets.get("gsheet_url", "")).encode("utf-8")).hexdigest()[:12] if gs_enabled else ""
+    return _cached_users_data(gs_enabled, gs_fp)
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _cached_departments_data(gs_enabled, gs_fp):
     depts = list(DEFAULT_DEPARTMENTS)
     dept_file = _find_file_case_insensitive("Departments.xlsx")
     if dept_file:
@@ -512,7 +578,7 @@ def load_departments_data():
         except Exception:
             pass
 
-    if has_gsheets_secrets():
+    if gs_enabled:
         try:
             _, sh = get_gsheets_client_and_sheet()
             ws_d = sh.worksheet("Departments")
@@ -522,6 +588,12 @@ def load_departments_data():
         except Exception:
             pass
     return depts
+
+
+def load_departments_data():
+    gs_enabled = has_gsheets_secrets()
+    gs_fp = hashlib.sha256(str(st.secrets.get("gsheet_url", "")).encode("utf-8")).hexdigest()[:12] if gs_enabled else ""
+    return _cached_departments_data(gs_enabled, gs_fp)
 
 
 def log_user_login(username):
@@ -707,10 +779,13 @@ with st.sidebar:
     st.header("الإعدادات والبيانات")
     current_cab = st.text_input("رقم الدولاب الحالي (اختياري)", value="")
     search_gn = st.text_input("بحث برقم GN (مثال: 12345 أو GN12345)", value="")
+    fast_ocr_mode = st.checkbox("⚡ وضع سريع (مناسب للخطة المجانية)", value=True)
 
     if has_gsheets_secrets():
         if st.button("🔄 تحميل من Google Sheets", use_container_width=True):
             try:
+                _cached_users_data.clear()
+                _cached_departments_data.clear()
                 cat, sh, ws = load_catalog_from_gsheets()
                 st.session_state.catalog = cat
                 st.session_state.gs_sh = sh
@@ -761,12 +836,19 @@ with tab1:
         type=[e.lstrip(".") for e in IMG_EXT],
         accept_multiple_files=True,
     )
+    if files and len(files) > MAX_BATCH_FILES:
+        st.warning(f"تم اختيار {len(files)} صور؛ يُنصح بمعالجة {MAX_BATCH_FILES} صور كحد أقصى في الدفعة لتجنب الـ throttle.")
+
     if st.button("▶️ بدء التحليل", type="primary") and files:
         all_rows = []
         scan_records = []
-        for uf in files:
-            bgr = uploaded_to_bgr(uf)
-            keys, counts, base_bgr, key_boxes = ocr_image_gn(bgr, known_keys)
+        progress = st.progress(0.0, text="جاري تجهيز الصور...")
+        total = len(files)
+
+        for idx_f, uf in enumerate(files):
+            progress.progress(idx_f / total, text=f"جاري تحليل {uf.name} ({idx_f + 1}/{total})...")
+            bgr = uploaded_to_bgr(uf, max_side=1400 if fast_ocr_mode else 1750)
+            keys, counts, base_bgr, key_boxes = ocr_image_gn(bgr, known_keys, fast_mode=fast_ocr_mode)
             locs_in_img = [catalog[k]["location"] for k in keys if k in catalog and catalog[k].get("location")]
             majority_loc = Counter(locs_in_img).most_common(1)[0][0] if locs_in_img else None
 
@@ -804,6 +886,7 @@ with tab1:
                     "rows": img_rows,
                 })
 
+        progress.progress(1.0, text="اكتمل التحليل.")
         st.session_state.last_scan_rows = scan_records
 
         if all_rows:
@@ -816,8 +899,7 @@ with tab1:
                     except Exception:
                         inv_ws = sh.add_worksheet(title="Inventory", rows=1000, cols=11)
                         inv_ws.append_row(list(all_rows[0].keys()), value_input_option="USER_ENTERED")
-                    for r in all_rows:
-                        inv_ws.append_row(list(r.values()), value_input_option="USER_ENTERED")
+                    inv_ws.append_rows([list(r.values()) for r in all_rows], value_input_option="USER_ENTERED")
                     st.toast("تم حفظ نتائج الجرد في ورقة Inventory داخل Google Sheets.")
                 except Exception as ex:
                     st.warning(f"تعذر الحفظ التلقائي في ورقة Inventory: {ex}")
