@@ -49,7 +49,7 @@ GN_NAMES = ("gn", "g.n", "g n", "الرقم العام", "رقم عام", "رق�
 GN_MIN_DIGITS = 1
 GN_MAX_DIGITS = 5
 FUZZY_MIN_DIGITS = 5
-MAX_OCR_SIDE = 1600
+MAX_UPLOAD_SIDE = 2600
 MAX_BATCH_FILES = 5
 
 DEFAULT_DEPARTMENTS = [
@@ -167,19 +167,22 @@ def get_rapid_ocr():
 
 
 def _image_hash(bgr_img):
-    ok, buf = cv2.imencode(".jpg", bgr_img, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+    ok, buf = cv2.imencode(".jpg", bgr_img, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
     data = buf.tobytes() if ok else bgr_img.tobytes()
     return hashlib.sha256(data).hexdigest()
 
 
-def uploaded_to_bgr(uploaded_file, max_side=MAX_OCR_SIDE):
+def uploaded_to_bgr(uploaded_file, max_side=MAX_UPLOAD_SIDE):
     img = Image.open(uploaded_file)
     img = ImageOps.exif_transpose(img).convert("RGB")
     if max_side:
         w, h = img.size
         if max(w, h) > max_side:
             scale = max_side / float(max(w, h))
-            img = img.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.LANCZOS)
+            img = img.resize(
+                (max(1, int(w * scale)), max(1, int(h * scale))),
+                Image.Resampling.LANCZOS,
+            )
     return cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
 
 
@@ -279,23 +282,24 @@ def _extract_from_ocr_items_with_boxes(out, known, rot_code, rot_shape, is_botto
             if len(cleaned) >= 4 and cleaned in known:
                 detections.append((cleaned, bbox))
 
-    return detections
+    return detections, entries
 
 
 def _run_ocr_passes(eng, base, known, rot_codes, allow_bottom_fallback=True):
     found_keys = []
     key_boxes = {}
+    raw_entries = []
 
     for code in rot_codes:
         rot = base if code is None else cv2.rotate(base, code)
         try:
-            out = eng(rot, use_cls=False)
+            out = eng(rot, use_cls=True)
         except TypeError:
             out = eng(rot)
         if isinstance(out, tuple):
             out = out[0]
 
-        dets = _extract_from_ocr_items_with_boxes(
+        dets, entries = _extract_from_ocr_items_with_boxes(
             out,
             known,
             code,
@@ -305,27 +309,36 @@ def _run_ocr_passes(eng, base, known, rot_codes, allow_bottom_fallback=True):
             1.0,
             base.shape,
         )
+        for txt, _bbox in entries:
+            if txt not in raw_entries:
+                raw_entries.append(txt)
         for k, bbox in dets:
             found_keys.append(k)
             key_boxes.setdefault(k, []).append(bbox)
 
     if allow_bottom_fallback and not found_keys:
         bh, _ = base.shape[:2]
-        bottom_y_start = int(bh * 0.45)
-        bottom_scale = 1.35
+        bottom_y_start = int(bh * 0.55)
+        bottom_scale = 2.0
         bottom_strip = base[bottom_y_start:, :]
-        bottom_up = cv2.resize(bottom_strip, None, fx=bottom_scale, fy=bottom_scale, interpolation=cv2.INTER_LINEAR)
+        bottom_up = cv2.resize(
+            bottom_strip,
+            None,
+            fx=bottom_scale,
+            fy=bottom_scale,
+            interpolation=cv2.INTER_CUBIC,
+        )
 
-        for code in (None, cv2.ROTATE_90_CLOCKWISE):
+        for code in (None, cv2.ROTATE_90_CLOCKWISE, cv2.ROTATE_90_COUNTERCLOCKWISE, cv2.ROTATE_180):
             rot = bottom_up if code is None else cv2.rotate(bottom_up, code)
             try:
-                out = eng(rot, use_cls=False)
+                out = eng(rot, use_cls=True)
             except TypeError:
                 out = eng(rot)
             if isinstance(out, tuple):
                 out = out[0]
 
-            dets = _extract_from_ocr_items_with_boxes(
+            dets, entries = _extract_from_ocr_items_with_boxes(
                 out,
                 known,
                 code,
@@ -335,6 +348,9 @@ def _run_ocr_passes(eng, base, known, rot_codes, allow_bottom_fallback=True):
                 bottom_scale,
                 base.shape,
             )
+            for txt, _bbox in entries:
+                if txt not in raw_entries:
+                    raw_entries.append(txt)
             for k, bbox in dets:
                 found_keys.append(k)
                 key_boxes.setdefault(k, []).append(bbox)
@@ -344,7 +360,7 @@ def _run_ocr_passes(eng, base, known, rot_codes, allow_bottom_fallback=True):
     for k in found_keys:
         if k not in ordered:
             ordered.append(k)
-    return ordered, counts, key_boxes
+    return ordered, counts, key_boxes, raw_entries[:80]
 
 
 @st.cache_data(show_spinner=False, max_entries=64)
@@ -354,27 +370,31 @@ def _cached_ocr_core(img_hash, bgr_bytes, shape, known_tuple, fast_mode):
         raise RuntimeError("محرك RapidOCR غير متوفر. تأكد من تثبيت rapidocr-onnxruntime و onnxruntime.")
     bgr_img = np.frombuffer(bgr_bytes, dtype=np.uint8).reshape(shape)
     h, w = bgr_img.shape[:2]
-    target_max = 1400.0 if fast_mode else 1750.0
-    scale = min(1.0, target_max / max(h, w))
-    base = cv2.resize(bgr_img, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1 else bgr_img
+    target_max = 1800.0 if fast_mode else 2600.0
+    scale = target_max / float(max(h, w))
+    if abs(scale - 1.0) > 0.03:
+        interp = cv2.INTER_CUBIC if scale > 1.0 else cv2.INTER_AREA
+        base = cv2.resize(bgr_img, None, fx=scale, fy=scale, interpolation=interp)
+    else:
+        base = bgr_img
 
-    rot_codes = (None, cv2.ROTATE_90_CLOCKWISE) if fast_mode else tuple(ROT_CODES)
-    ordered, counts, key_boxes = _run_ocr_passes(
+    rot_codes = (None, cv2.ROTATE_90_CLOCKWISE, cv2.ROTATE_90_COUNTERCLOCKWISE) if fast_mode else tuple(ROT_CODES)
+    ordered, counts, key_boxes, raw_entries = _run_ocr_passes(
         eng,
         base,
         set(known_tuple),
         rot_codes=rot_codes,
-        allow_bottom_fallback=not fast_mode,
+        allow_bottom_fallback=True,
     )
-    ok, enc = cv2.imencode(".jpg", base, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+    ok, enc = cv2.imencode(".jpg", base, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
     base_bytes = enc.tobytes() if ok else base.tobytes()
-    return ordered, dict(counts), key_boxes, base_bytes, bool(ok)
+    return ordered, dict(counts), key_boxes, base_bytes, bool(ok), raw_entries
 
 
-def ocr_image_gn(bgr_img, known, fast_mode=True):
+def ocr_image_gn(bgr_img, known, fast_mode=False):
     img_hash = _image_hash(bgr_img)
     known_tuple = tuple(sorted(known or ()))
-    ordered, counts_dict, key_boxes, base_bytes, is_jpeg = _cached_ocr_core(
+    ordered, counts_dict, key_boxes, base_bytes, is_jpeg, raw_entries = _cached_ocr_core(
         img_hash,
         bgr_img.tobytes(),
         bgr_img.shape,
@@ -386,11 +406,11 @@ def ocr_image_gn(bgr_img, known, fast_mode=True):
         base_bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
     else:
         h, w = bgr_img.shape[:2]
-        target_max = 1400.0 if fast_mode else 1750.0
-        scale = min(1.0, target_max / max(h, w))
-        bh, bw = (int(h * scale), int(w * scale)) if scale < 1 else (h, w)
+        target_max = 1800.0 if fast_mode else 2600.0
+        scale = target_max / float(max(h, w))
+        bh, bw = (int(h * scale), int(w * scale)) if abs(scale - 1.0) > 0.03 else (h, w)
         base_bgr = np.frombuffer(base_bytes, dtype=np.uint8).reshape((bh, bw, 3))
-    return ordered, Counter(counts_dict), base_bgr, key_boxes
+    return ordered, Counter(counts_dict), base_bgr, key_boxes, raw_entries
 
 
 def draw_gn_pointer(base_bgr, key_boxes, selected_key=None):
@@ -779,7 +799,7 @@ with st.sidebar:
     st.header("الإعدادات والبيانات")
     current_cab = st.text_input("رقم الدولاب الحالي (اختياري)", value="")
     search_gn = st.text_input("بحث برقم GN (مثال: 12345 أو GN12345)", value="")
-    fast_ocr_mode = st.checkbox("⚡ وضع سريع (مناسب للخطة المجانية)", value=True)
+    fast_ocr_mode = st.checkbox("⚡ وضع سريع (قد يقلل الدقة للصور المائلة)", value=False)
 
     if has_gsheets_secrets():
         if st.button("🔄 تحميل من Google Sheets", use_container_width=True):
@@ -847,8 +867,12 @@ with tab1:
 
         for idx_f, uf in enumerate(files):
             progress.progress(idx_f / total, text=f"جاري تحليل {uf.name} ({idx_f + 1}/{total})...")
-            bgr = uploaded_to_bgr(uf, max_side=1400 if fast_ocr_mode else 1750)
-            keys, counts, base_bgr, key_boxes = ocr_image_gn(bgr, known_keys, fast_mode=fast_ocr_mode)
+            bgr = uploaded_to_bgr(uf, max_side=1800 if fast_ocr_mode else MAX_UPLOAD_SIDE)
+            keys, counts, base_bgr, key_boxes, raw_entries = ocr_image_gn(
+                bgr,
+                known_keys,
+                fast_mode=fast_ocr_mode,
+            )
             locs_in_img = [catalog[k]["location"] for k in keys if k in catalog and catalog[k].get("location")]
             majority_loc = Counter(locs_in_img).most_common(1)[0][0] if locs_in_img else None
 
@@ -859,6 +883,7 @@ with tab1:
                     "key_boxes": key_boxes,
                     "keys": [],
                     "rows": [],
+                    "raw_entries": raw_entries,
                 })
             else:
                 img_rows = []
@@ -884,6 +909,7 @@ with tab1:
                     "key_boxes": key_boxes,
                     "keys": keys,
                     "rows": img_rows,
+                    "raw_entries": raw_entries,
                 })
 
         progress.progress(1.0, text="اكتمل التحليل.")
@@ -911,6 +937,9 @@ with tab1:
             with col_tbl:
                 if not rec["rows"]:
                     st.info(f"لم يتم التعرف على أرقام GN واضحة في {rec['name']}.")
+                    if rec.get("raw_entries"):
+                        with st.expander("عرض النصوص الخام الملتقطة (للتشخيص)"):
+                            st.write(rec["raw_entries"])
                     selected_key = None
                 else:
                     df_img = filter_inventory_df(pd.DataFrame(rec["rows"]), active_filter_1).reset_index(drop=True)
