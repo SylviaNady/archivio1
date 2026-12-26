@@ -181,23 +181,18 @@ def _map_bbox_to_base(bbox, rot_code, rot_shape, is_bottom_strip, bottom_y_start
     x1, y1, x2, y2 = bbox
     rh, rw = rot_shape[:2]
 
-    # إرجاع الإحداثيات من الصورة المدورة إلى اتجاه img_variant قبل التدوير
     if rot_code == cv2.ROTATE_90_CLOCKWISE:
-        # rot[r, c] = src[vh - 1 - c, r]
         ox1, oy1 = y1, (rw - 1 - x2)
         ox2, oy2 = y2, (rw - 1 - x1)
     elif rot_code == cv2.ROTATE_90_COUNTERCLOCKWISE:
-        # rot[r, c] = src[c, vw - 1 - r]
         ox1, oy1 = (rh - 1 - y2), x1
         ox2, oy2 = (rh - 1 - y1), x2
     elif rot_code == cv2.ROTATE_180:
-        # rot[r, c] = src[vh - 1 - r, vw - 1 - c]
         ox1, oy1 = (rw - 1 - x2), (rh - 1 - y2)
         ox2, oy2 = (rw - 1 - x1), (rh - 1 - y1)
     else:
         ox1, oy1, ox2, oy2 = x1, y1, x2, y2
 
-    # إذا كانت من الشريط السفلي المكبّر، نرجعها لمقياس base وإحداثياته
     if is_bottom_strip:
         bx1 = int(ox1 / bottom_scale)
         by1 = int(bottom_y_start + (oy1 / bottom_scale))
@@ -245,7 +240,6 @@ def _extract_from_ocr_items_with_boxes(out, known, rot_code, rot_shape, is_botto
         )
         entries.append((txt, bbox))
 
-    # 1) سطر واحد + دمج كل سطرين متتاليين
     for i, (txt, bbox) in enumerate(entries):
         pair_texts = [(txt, [bbox])]
         if i + 1 < len(entries):
@@ -264,7 +258,6 @@ def _extract_from_ocr_items_with_boxes(out, known, rot_code, rot_shape, is_botto
                 if ub:
                     detections.append((k, ub))
 
-    # 2) استرجاع ذكي للأرقام المعروفة في الفهرس
     if known:
         for txt, bbox in entries:
             cleaned = _digits(txt.translate(ARABIC_DIGITS))
@@ -280,26 +273,46 @@ def ocr_image_gn(bgr_img, known):
         raise RuntimeError("محرك RapidOCR غير متوفر. تأكد من تثبيت rapidocr-onnxruntime و onnxruntime.")
 
     h, w = bgr_img.shape[:2]
-    scale = min(1.0, 2600.0 / max(h, w))
+    scale = min(1.0, 1900.0 / max(h, w))
     base = cv2.resize(bgr_img, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1 else bgr_img
-
-    bh, _ = base.shape[:2]
-    bottom_y_start = int(bh * 0.45)
-    bottom_scale = 1.6
-    bottom_strip = base[bottom_y_start:, :]
-    bottom_up = cv2.resize(bottom_strip, None, fx=bottom_scale, fy=bottom_scale, interpolation=cv2.INTER_CUBIC)
 
     found_keys = []
     key_boxes = {}
 
-    variants = [
-        (base, False),
-        (bottom_up, True),
-    ]
+    # المرحلة 1: مسح الصورة الأساسية عبر زوايا التدوير
+    for code in ROT_CODES:
+        rot = base if code is None else cv2.rotate(base, code)
+        try:
+            out = eng(rot, use_cls=False)
+        except TypeError:
+            out = eng(rot)
+        if isinstance(out, tuple):
+            out = out[0]
 
-    for img_variant, is_bottom in variants:
-        for code in ROT_CODES:
-            rot = img_variant if code is None else cv2.rotate(img_variant, code)
+        dets = _extract_from_ocr_items_with_boxes(
+            out,
+            known,
+            code,
+            rot.shape,
+            False,
+            0,
+            1.0,
+            base.shape,
+        )
+        for k, bbox in dets:
+            found_keys.append(k)
+            key_boxes.setdefault(k, []).append(bbox)
+
+    # المرحلة 2: فحص الشريط السفلي مكبّرًا فقط إذا لم يُعثر على نتائج في المرحلة الأولى
+    if not found_keys:
+        bh, _ = base.shape[:2]
+        bottom_y_start = int(bh * 0.45)
+        bottom_scale = 1.4
+        bottom_strip = base[bottom_y_start:, :]
+        bottom_up = cv2.resize(bottom_strip, None, fx=bottom_scale, fy=bottom_scale, interpolation=cv2.INTER_LINEAR)
+
+        for code in (None, cv2.ROTATE_90_CLOCKWISE, cv2.ROTATE_90_COUNTERCLOCKWISE):
+            rot = bottom_up if code is None else cv2.rotate(bottom_up, code)
             try:
                 out = eng(rot, use_cls=False)
             except TypeError:
@@ -312,7 +325,7 @@ def ocr_image_gn(bgr_img, known):
                 known,
                 code,
                 rot.shape,
-                is_bottom,
+                True,
                 bottom_y_start,
                 bottom_scale,
                 base.shape,
@@ -335,29 +348,24 @@ def draw_gn_pointer(base_bgr, key_boxes, selected_key=None):
     if not selected_key or selected_key not in key_boxes or not key_boxes[selected_key]:
         return cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB)
 
-    # رسم إشارات خفيفة لباقي الأرقام المعروفة
     for k, boxes in key_boxes.items():
         if k == selected_key:
             continue
         for (x1, y1, x2, y2) in boxes:
             cv2.rectangle(canvas, (x1, y1), (x2, y2), (255, 190, 0), 2)
 
-    # اختيار أفضل صندوق للرقم المختار ورسم دائرة وسهم واضحين عليه
     x1, y1, x2, y2 = key_boxes[selected_key][0]
     cx = int((x1 + x2) / 2)
     cy = int((y1 + y2) / 2)
     radius = max(18, int(max(x2 - x1, y2 - y1) * 0.65))
 
-    # دائرة حمراء/برتقالية واضحة حول الملصق
     cv2.circle(canvas, (cx, cy), radius, (0, 0, 255), 4)
 
-    # تحديد نقطة بداية السهم من خارج الدائرة
     start_x = min(w - 15, cx + radius + int(w * 0.08))
     start_y = max(25, cy - radius - int(h * 0.06))
     if start_x - cx < radius + 12:
         start_x = max(15, cx - radius - int(w * 0.08))
 
-    # حساب نقطة نهاية السهم على حافة الدائرة باتجاه المركز
     dx = cx - start_x
     dy = cy - start_y
     dist = max(1.0, (dx ** 2 + dy ** 2) ** 0.5)
@@ -437,490 +445,4 @@ def _df_to_catalog(df):
         k = norm_gn(r[gn_c])
         if not k or not gn_len_ok(k) or k in book_info:
             continue
-        val = lambda c: "" if c is None or pd.isna(r[c]) else str(r[c]).strip()
-        book_info[k] = {
-            "gn": k,
-            "location": val(loc_c),
-            "shelf": val(shelf_c),
-            "title": val(title_c),
-            "author": val(author_c),
-            "department": val(dept_c),
-        }
-    return book_info
-
-
-def has_gsheets_secrets():
-    return (
-        gspread is not None
-        and Credentials is not None
-        and "gcp_service_account" in st.secrets
-        and "gsheet_url" in st.secrets
-    )
-
-
-def get_gsheets_client_and_sheet():
-    scopes = [
-        "https://www.googleapis.com/auth/spreadsheets",
-        "https://www.googleapis.com/auth/drive",
-    ]
-    sa_info = dict(st.secrets["gcp_service_account"])
-    if "private_key" in sa_info:
-        sa_info["private_key"] = _normalize_private_key(sa_info["private_key"])
-    creds = Credentials.from_service_account_info(sa_info, scopes=scopes)
-    client = gspread.authorize(creds)
-    sh = client.open_by_url(st.secrets["gsheet_url"])
-    return client, sh
-
-
-def load_users_data():
-    users = {}
-    users_file = _find_file_case_insensitive("users.xlsx")
-    if users_file:
-        try:
-            users.update(_df_to_users(pd.read_excel(users_file, dtype=str)))
-        except Exception:
-            pass
-
-    if has_gsheets_secrets():
-        try:
-            _, sh = get_gsheets_client_and_sheet()
-            ws_u = sh.worksheet("Users")
-            gs_users = _df_to_users(pd.DataFrame(ws_u.get_all_records()))
-            if gs_users:
-                users.update(gs_users)
-        except Exception:
-            pass
-    return users
-
-
-def load_departments_data():
-    depts = list(DEFAULT_DEPARTMENTS)
-    dept_file = _find_file_case_insensitive("Departments.xlsx")
-    if dept_file:
-        try:
-            loaded = _df_to_departments(pd.read_excel(dept_file, dtype=str))
-            if loaded:
-                depts = loaded
-        except Exception:
-            pass
-
-    if has_gsheets_secrets():
-        try:
-            _, sh = get_gsheets_client_and_sheet()
-            ws_d = sh.worksheet("Departments")
-            gs_depts = _df_to_departments(pd.DataFrame(ws_d.get_all_records()))
-            if gs_depts:
-                depts = gs_depts
-        except Exception:
-            pass
-    return depts
-
-
-def log_user_login(username):
-    entry = {
-        "username": username,
-        "login_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-    }
-    st.session_state.login_history.append(entry)
-    if has_gsheets_secrets():
-        try:
-            _, sh = get_gsheets_client_and_sheet()
-            try:
-                log_ws = sh.worksheet("Login_Logs")
-            except Exception:
-                log_ws = sh.add_worksheet(title="Login_Logs", rows=1000, cols=5)
-                log_ws.append_row(["username", "login_at"], value_input_option="USER_ENTERED")
-            log_ws.append_row([entry["username"], entry["login_at"]], value_input_option="USER_ENTERED")
-        except Exception:
-            pass
-
-
-def load_catalog_from_gsheets():
-    _, sh = get_gsheets_client_and_sheet()
-    ws = sh.sheet1
-    df = pd.DataFrame(ws.get_all_records())
-    return _df_to_catalog(df), sh, ws
-
-
-def append_to_gsheets(ws, row_dict):
-    headers = ws.row_values(1)
-    if not headers:
-        headers = ["GN", "location", "title", "author", "department", "shelf", "updated_at"]
-        ws.append_row(headers, value_input_option="USER_ENTERED")
-    row = [row_dict.get(h, row_dict.get(h.lower(), "")) for h in headers]
-    ws.append_row(row, value_input_option="USER_ENTERED")
-
-
-def _cab_norm(v):
-    t = re.sub(r"\s+", "", str(v or "").translate(ARABIC_DIGITS)).lower()
-    return re.sub(r"\.0+$", "", t)
-
-
-def evaluate_key(key, book_info, current_cabinet="", shelf_majority=None):
-    info = book_info.get(key)
-    ref = _cab_norm(current_cabinet)
-    if info is None:
-        return "غير موجود في ملف البيانات", "unknown", info
-    loc = info.get("location", "")
-    if ref:
-        if not loc:
-            return "الدولاب غير مسجّل", "unsure", info
-        if _cab_norm(loc) == ref:
-            return "✔ في مكانه الصحيح", "ok", info
-        return f"✘ في مكان خاطئ (المسجّل: {loc} — الحالي: {current_cabinet.strip()})", "bad", info
-    if not loc:
-        return "الدولاب غير مسجّل", "unsure", info
-    if shelf_majority and _cab_norm(loc) != _cab_norm(shelf_majority):
-        return f"✘ في مكان خاطئ (الأغلبية: {shelf_majority})", "bad", info
-    return "✔ متطابق مع المسجّل", "ok", info
-
-
-def _is_wrong_place(status_text):
-    s = str(status_text or "")
-    return ("✘" in s) or ("مكان خاطئ" in s)
-
-
-def _is_not_in_excel(status_text):
-    s = str(status_text or "")
-    return "غير موجود في ملف البيانات" in s
-
-
-def filter_inventory_df(df, filter_mode):
-    if df is None or df.empty or "الحالة" not in df.columns:
-        return df
-    if filter_mode == "not_found":
-        return df[df["الحالة"].apply(_is_not_in_excel)]
-    if filter_mode == "wrong_place":
-        return df[df["الحالة"].apply(_is_wrong_place)]
-    return df
-
-
-def render_filter_buttons(state_key):
-    if state_key not in st.session_state:
-        st.session_state[state_key] = "all"
-
-    c1, c2, c3 = st.columns([1, 1.5, 1.3])
-    with c1:
-        if st.button("📋 الكل", key=f"{state_key}_btn_all", use_container_width=True):
-            st.session_state[state_key] = "all"
-    with c2:
-        if st.button("❓ غير موجود بالإكسل", key=f"{state_key}_btn_not_found", use_container_width=True):
-            st.session_state[state_key] = "not_found"
-    with c3:
-        if st.button("✘ في مكان خاطئ", key=f"{state_key}_btn_wrong", use_container_width=True):
-            st.session_state[state_key] = "wrong_place"
-
-    return st.session_state[state_key]
-
-
-def style_inventory_df(df):
-    if df is None or df.empty:
-        return df
-
-    def _highlight_row(row):
-        status = str(row.get("الحالة", "") or "")
-        if _is_wrong_place(status):
-            return ["background-color: rgba(255, 75, 75, 0.18);"] * len(row)
-        return [""] * len(row)
-
-    return df.style.apply(_highlight_row, axis=1)
-
-
-# ======================================================================
-# تهيئة الجلسة وتسجيل الدخول
-# ======================================================================
-if "logged_in_user" not in st.session_state:
-    st.session_state.logged_in_user = None
-if "login_history" not in st.session_state:
-    st.session_state.login_history = []
-if "departments" not in st.session_state:
-    st.session_state.departments = load_departments_data()
-if "catalog" not in st.session_state:
-    st.session_state.catalog = {}
-if "inventory_rows" not in st.session_state:
-    st.session_state.inventory_rows = []
-if "last_scan_rows" not in st.session_state:
-    st.session_state.last_scan_rows = []
-if "gs_sh" not in st.session_state:
-    st.session_state.gs_sh = None
-if "gs_ws" not in st.session_state:
-    st.session_state.gs_ws = None
-if "auto_loaded_gs" not in st.session_state:
-    st.session_state.auto_loaded_gs = False
-
-users_db = load_users_data()
-
-if not st.session_state.logged_in_user:
-    st.title("🔐 تسجيل الدخول — نظام مكتبة الكتب الجامعية")
-    if not users_db:
-        st.error("تعذر العثور على بيانات المستخدمين. تأكد من رفع users.xlsx أو ضبط ورقة Users.")
-        st.stop()
-
-    with st.form("login_form"):
-        u_input = st.text_input("اسم المستخدم (username)")
-        p_input = st.text_input("كلمة المرور (password)", type="password")
-        login_btn = st.form_submit_button("دخول", type="primary")
-
-    if login_btn:
-        u_clean = _clean_text(u_input).lower()
-        p_clean = _clean_text(p_input)
-        rec = users_db.get(u_clean)
-        if rec and rec["password"] == p_clean:
-            st.session_state.logged_in_user = rec["username"]
-            log_user_login(rec["username"])
-            st.rerun()
-        else:
-            st.error("اسم المستخدم أو كلمة المرور غير صحيحة.")
-    st.stop()
-
-
-# ======================================================================
-# واجهة المستخدم الرئيسية بعد تسجيل الدخول
-# ======================================================================
-st.title("📚 نظام التعرف على كتب المكتبة الجامعية — نسخة الويب")
-
-if has_gsheets_secrets() and not st.session_state.auto_loaded_gs and not st.session_state.catalog:
-    st.session_state.auto_loaded_gs = True
-    try:
-        cat, sh, ws = load_catalog_from_gsheets()
-        st.session_state.catalog = cat
-        st.session_state.gs_sh = sh
-        st.session_state.gs_ws = ws
-    except Exception:
-        pass
-
-with st.sidebar:
-    st.markdown(f"**المستخدم الحالي:** `{st.session_state.logged_in_user}`")
-    if st.button("🚪 تسجيل الخروج", use_container_width=True):
-        st.session_state.logged_in_user = None
-        st.rerun()
-
-    st.divider()
-    st.header("الإعدادات والبيانات")
-    current_cab = st.text_input("رقم الدولاب الحالي (اختياري)", value="")
-    search_gn = st.text_input("بحث برقم GN (مثال: 12345 أو GN12345)", value="")
-
-    if has_gsheets_secrets():
-        if st.button("🔄 تحميل من Google Sheets", use_container_width=True):
-            try:
-                cat, sh, ws = load_catalog_from_gsheets()
-                st.session_state.catalog = cat
-                st.session_state.gs_sh = sh
-                st.session_state.gs_ws = ws
-                st.session_state.departments = load_departments_data()
-                st.success(f"تم تحميل {len(cat)} كتاب من Google Sheets.")
-            except Exception as ex:
-                st.error(f"تعذر الاتصال بـ Google Sheets: {ex}")
-    else:
-        st.info("لم يُضبط Google Sheets بعد في Secrets؛ يمكنك رفع ملف GN.xlsx مؤقتًا.")
-
-    uploaded_excel = st.file_uploader("رفع ملف GN.xlsx", type=["xlsx", "xls"])
-    if uploaded_excel is not None:
-        try:
-            df_ex = pd.read_excel(uploaded_excel, dtype=str)
-            st.session_state.catalog = _df_to_catalog(df_ex)
-            st.success(f"تم تحميل {len(st.session_state.catalog)} كتاب من الملف.")
-        except Exception as ex:
-            st.error(f"خطأ في قراءة ملف الإكسل: {ex}")
-    elif not st.session_state.catalog:
-        gn_file = _find_file_case_insensitive("GN.xlsx")
-        if gn_file:
-            try:
-                st.session_state.catalog = _df_to_catalog(pd.read_excel(gn_file, dtype=str))
-            except Exception:
-                pass
-
-catalog = st.session_state.catalog
-known_keys = set(catalog.keys())
-departments_list = st.session_state.departments or list(DEFAULT_DEPARTMENTS)
-
-if search_gn.strip():
-    q = norm_gn(search_gn)
-    if q in catalog:
-        b = catalog[q]
-        st.success(
-            f"تم العثور على GN:{q} — العنوان: {b['title'] or '—'} | "
-            f"المؤلف: {b['author'] or '—'} | الدولاب: {b['location'] or '—'}"
-        )
-    else:
-        st.warning(f"الرقم GN:{q} غير موجود في الفهرس المحمّل حاليًا.")
-
-tab1, tab2, tab3 = st.tabs(["📷 تحليل صور الأرفف", "📋 سجل الجرد والتصدير", "➕ إضافة مقتنى جديد"])
-
-with tab1:
-    files = st.file_uploader(
-        "اختر صورة رف أو أكثر",
-        type=[e.lstrip(".") for e in IMG_EXT],
-        accept_multiple_files=True,
-    )
-    if st.button("▶️ بدء التحليل", type="primary") and files:
-        all_rows = []
-        scan_records = []
-        for uf in files:
-            bgr = uploaded_to_bgr(uf)
-            keys, counts, base_bgr, key_boxes = ocr_image_gn(bgr, known_keys)
-            locs_in_img = [catalog[k]["location"] for k in keys if k in catalog and catalog[k].get("location")]
-            majority_loc = Counter(locs_in_img).most_common(1)[0][0] if locs_in_img else None
-
-            if not keys:
-                scan_records.append({
-                    "name": uf.name,
-                    "base_bgr": base_bgr,
-                    "key_boxes": key_boxes,
-                    "keys": [],
-                    "rows": [],
-                })
-            else:
-                img_rows = []
-                for k in keys:
-                    status, _tag, info = evaluate_key(k, catalog, current_cab, majority_loc)
-                    row = {
-                        "الصورة": uf.name,
-                        "GN": f"GN:{k}",
-                        "العنوان": (info or {}).get("title", "—"),
-                        "المؤلف": (info or {}).get("author", "—"),
-                        "القسم": (info or {}).get("department", "—"),
-                        "الدولاب": (info or {}).get("location", "—"),
-                        "الحالة": status,
-                        "التكرار": counts[k],
-                        "المستخدم": st.session_state.logged_in_user,
-                        "الوقت": time.strftime("%H:%M:%S"),
-                    }
-                    img_rows.append(row)
-                    all_rows.append(row)
-                scan_records.append({
-                    "name": uf.name,
-                    "base_bgr": base_bgr,
-                    "key_boxes": key_boxes,
-                    "keys": keys,
-                    "rows": img_rows,
-                })
-
-        st.session_state.last_scan_rows = scan_records
-
-        if all_rows:
-            st.session_state.inventory_rows.extend(all_rows)
-            if st.session_state.gs_sh is not None:
-                try:
-                    sh = st.session_state.gs_sh
-                    try:
-                        inv_ws = sh.worksheet("Inventory")
-                    except Exception:
-                        inv_ws = sh.add_worksheet(title="Inventory", rows=1000, cols=11)
-                        inv_ws.append_row(list(all_rows[0].keys()), value_input_option="USER_ENTERED")
-                    for r in all_rows:
-                        inv_ws.append_row(list(r.values()), value_input_option="USER_ENTERED")
-                    st.toast("تم حفظ نتائج الجرد في ورقة Inventory داخل Google Sheets.")
-                except Exception as ex:
-                    st.warning(f"تعذر الحفظ التلقائي في ورقة Inventory: {ex}")
-
-    if st.session_state.last_scan_rows:
-        active_filter_1 = render_filter_buttons("tab1_filter_mode")
-        for idx, rec in enumerate(st.session_state.last_scan_rows):
-            col_img, col_tbl = st.columns([1, 1.6])
-            with col_tbl:
-                if not rec["rows"]:
-                    st.info(f"لم يتم التعرف على أرقام GN واضحة في {rec['name']}.")
-                    selected_key = None
-                else:
-                    df_img = filter_inventory_df(pd.DataFrame(rec["rows"]), active_filter_1).reset_index(drop=True)
-                    if df_img.empty:
-                        st.info("لا توجد صفوف مطابقة للتصفية المختارة في هذه الصورة.")
-                        selected_key = None
-                    else:
-                        options_gn = [str(x).replace("GN:", "") for x in df_img["GN"].tolist()]
-                        picked_gn = st.selectbox(
-                            "🎯 اختر رقم GN للتأشير عليه بسهم ودائرة في الصورة:",
-                            options=["— بدون تأشير —"] + options_gn,
-                            key=f"pick_gn_{idx}",
-                        )
-                        selected_key = None if picked_gn == "— بدون تأشير —" else picked_gn
-
-                        try:
-                            event = st.dataframe(
-                                style_inventory_df(df_img),
-                                use_container_width=True,
-                                hide_index=True,
-                                on_select="rerun",
-                                selection_mode="single-row",
-                                key=f"tbl_scan_{idx}",
-                            )
-                            sel_rows = getattr(getattr(event, "selection", None), "rows", []) or []
-                            if sel_rows:
-                                row_idx = sel_rows[0]
-                                if 0 <= row_idx < len(df_img):
-                                    selected_key = str(df_img.loc[row_idx, "GN"]).replace("GN:", "")
-                        except TypeError:
-                            st.dataframe(style_inventory_df(df_img), use_container_width=True, hide_index=True)
-
-            with col_img:
-                annotated_rgb = draw_gn_pointer(rec["base_bgr"], rec["key_boxes"], selected_key=selected_key)
-                caption_txt = f"{rec['name']} — التأشير على GN:{selected_key}" if selected_key else rec["name"]
-                st.image(annotated_rgb, caption=caption_txt, use_container_width=True)
-
-with tab2:
-    if st.session_state.inventory_rows:
-        active_filter_2 = render_filter_buttons("tab2_filter_mode")
-        df_inv_all = pd.DataFrame(st.session_state.inventory_rows)
-        df_inv_view = filter_inventory_df(df_inv_all, active_filter_2)
-
-        if df_inv_view.empty:
-            st.info("لا توجد عناصر مطابقة للتصفية المختارة في سجل الجلسة الحالية.")
-        else:
-            st.dataframe(style_inventory_df(df_inv_view), use_container_width=True, hide_index=True)
-
-        csv_bytes = df_inv_all.to_csv(index=False).encode("utf-8-sig")
-        st.download_button(
-            "⬇️ تنزيل تقرير الجرد (CSV)",
-            data=csv_bytes,
-            file_name="inventory_report.csv",
-            mime="text/csv",
-        )
-        if st.button("🗑️ مسح سجل الجلسة الحالية"):
-            st.session_state.inventory_rows = []
-            st.session_state.last_scan_rows = []
-            st.rerun()
-    else:
-        st.info("لا توجد عناصر مجرودة في هذه الجلسة بعد.")
-
-with tab3:
-    default_dept_idx = 0
-    if "Electrical eng" in departments_list:
-        default_dept_idx = departments_list.index("Electrical eng")
-
-    with st.form("new_book_form"):
-        c1, c2 = st.columns(2)
-        with c1:
-            new_gn = st.text_input("الرقم العام (GN) *")
-            new_title = st.text_input("العنوان *")
-            new_author = st.text_input("المؤلف")
-        with c2:
-            new_dept = st.selectbox("القسم", options=departments_list, index=default_dept_idx)
-            new_loc = st.text_input("الدولاب / مكان الكتاب (location) *")
-            new_shelf = st.text_input("الرف (shelf)")
-        submitted = st.form_submit_button("💾 حفظ المقتنى", type="primary")
-
-    if submitted:
-        k = norm_gn(new_gn)
-        if not gn_len_ok(k) or not new_title.strip() or not new_loc.strip():
-            st.error("يرجى إدخال رقم GN صحيح (1-5 خانات) والعنوان والدولاب.")
-        else:
-            record = {
-                "GN": k,
-                "location": new_loc.strip(),
-                "title": new_title.strip(),
-                "author": new_author.strip(),
-                "department": str(new_dept).strip(),
-                "shelf": new_shelf.strip(),
-                "added_by": st.session_state.logged_in_user,
-                "updated_at": time.strftime("%Y-%m-%d %H:%M"),
-            }
-            st.session_state.catalog[k] = record
-            if st.session_state.gs_ws is not None:
-                try:
-                    append_to_gsheets(st.session_state.gs_ws, record)
-                    st.success(f"تمت إضافة GN:{k} وحفظه في Google Sheets.")
-                except Exception as ex:
-                    st.warning(f"أُضيف في الجلسة ولكن تعذر الحفظ في Google Sheets: {ex}")
-            else:
-                st.success(f"تمت إضافة GN:{k} في الجلسة الحالية.")
+        val = lambda c: "" if c is None or pd.isna(r[c]) else str(r[c]).
